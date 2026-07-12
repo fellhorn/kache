@@ -7,6 +7,7 @@ use crate::args::RustcArgs;
 use crate::cache_key::FileHashStats;
 use crate::compile;
 use crate::compiler::cc::CcCompiler;
+use crate::compiler::nvcc::NvccCompiler;
 use crate::compiler::rustc::RustcCompiler;
 use crate::compiler::{
     ArtifactKind, ArtifactSet, Compiler, KeyCtx, classify_by_filename, plan_post_restore, platform,
@@ -726,6 +727,470 @@ fn restore_cc_from_cache(
         )?;
     }
     Ok(())
+}
+
+/// Run kache as a CUDA `nvcc` compiler wrapper (`CUDACXX=kache nvcc`,
+/// `NVCC=...`, or a cmake `CMAKE_CUDA_COMPILER_LAUNCHER`).
+///
+/// Caches the single-source `-c` device compile as one entry producing the
+/// object (plus optional `.d`): parse → refuse-check → cache key (nvcc/host
+/// versions + modeled flags + dependency-closure hash) → local lookup →
+/// remote lookup (daemon) → restore on hit, or compile + store + remote
+/// upload on miss.
+///
+/// Unlike [`run_cc`] (local-only today), this wires the remote cache from
+/// the start — the transport (`send_remote_check` / `send_upload_job`) is
+/// compiler-agnostic, keyed on `(cache_key, entry_dir)`. Cross-machine
+/// object portability is provided by the injected host `-ffile-prefix-map`
+/// rules and pinned `SOURCE_DATE_EPOCH` in [`NvccCompiler::execute`].
+pub fn run_nvcc(config: &Config, wrapper_args: &[String]) -> Result<i32> {
+    let start = std::time::Instant::now();
+    crate::link::set_windows_hardlink_restore(config.windows_hardlink);
+    // nvcc is a C-family driver; reuse the cc extra-allowlist knob as the
+    // escape hatch for flags kache's curated table doesn't model yet. A
+    // dedicated `[nvcc] extra_allowlist_flags` is a follow-up.
+    let compiler =
+        NvccCompiler::with_extra_allowlist_flags(config.cc_extra_allowlist_flags.clone());
+    let parsed = compiler
+        .parse(wrapper_args)
+        .context("parsing nvcc arguments")?;
+    let event_root = nvcc_event_root(&parsed);
+
+    let crate_name = parsed
+        .sources
+        .first()
+        .and_then(|s| s.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Refuse-to-cache check.
+    let refuse = compiler.refuse_reasons(&parsed);
+    if !refuse.is_empty() {
+        let reasons: Vec<&str> = refuse.iter().map(|r| r.description()).collect();
+        tracing::debug!("nvcc: passthrough ({})", reasons.join("; "));
+        return nvcc_passthrough_with_event(
+            config,
+            &parsed,
+            &crate_name,
+            &event_root,
+            start,
+            refuse_reason_string(&refuse),
+        );
+    }
+
+    let current_dir = std::env::current_dir().ok();
+    let exclude_roots: Vec<_> = current_dir.iter().cloned().collect();
+    if let Some(source) = parsed.sources.first()
+        && Config::source_excluded(source, &exclude_roots)
+    {
+        tracing::debug!("nvcc source excluded from cache: {}", source.display());
+        return nvcc_passthrough_with_event(
+            config,
+            &parsed,
+            &crate_name,
+            &event_root,
+            start,
+            format!("source excluded: {}", source.display()),
+        );
+    }
+
+    let store = match Store::open(config) {
+        Ok(store) => store,
+        Err(e) => {
+            warn_store_unavailable_once(config, &e);
+            return nvcc_passthrough_with_event(
+                config,
+                &parsed,
+                &crate_name,
+                &event_root,
+                start,
+                format!("store unavailable: {e}"),
+            );
+        }
+    };
+
+    // Compute the cache key (runs `nvcc -M` for the dependency closure and,
+    // once per build, `nvcc --dryrun` + version probes). Any failure →
+    // passthrough (runs the real compiler, surfaces the real diagnostic).
+    let key_start = std::time::Instant::now();
+    let file_hasher = crate::cache_key::FileHasher::new();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let key_ctx = KeyCtx {
+        file_hasher: &file_hasher,
+        path_normalizer: &path_normalizer,
+        cache_dir: &config.cache_dir,
+        key_salt: config.key_salt.as_deref(),
+    };
+    let cache_key = match compiler.cache_key(&parsed, &key_ctx) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::debug!("nvcc cache key failed for {}: {} — passthrough", crate_name, e);
+            return nvcc_passthrough_with_event(
+                config,
+                &parsed,
+                &crate_name,
+                &event_root,
+                start,
+                format!("uncacheable|{e}"),
+            );
+        }
+    };
+    let key_ms = key_start.elapsed().as_millis() as u64;
+    tracing::debug!("nvcc cache key for {}: {}", crate_name, &cache_key[..16]);
+
+    // ── Local cache lookup ───────────────────────────────────────
+    let lookup_start = std::time::Instant::now();
+    let lookup = match store.get(&cache_key) {
+        Ok(lookup) => lookup,
+        Err(e) => {
+            tracing::warn!("nvcc local store lookup failed for {}: {} — recompiling", crate_name, e);
+            return nvcc_passthrough_with_event(
+                config,
+                &parsed,
+                &crate_name,
+                &event_root,
+                start,
+                format!("store lookup failed: {e}"),
+            );
+        }
+    };
+    let lookup_ms = lookup_start.elapsed().as_millis() as u64;
+    if let Some(meta) = lookup {
+        if meta.files.is_empty() {
+            tracing::warn!("nvcc cache entry for {} has no files, evicting", crate_name);
+            let _ = store.remove_entry(&cache_key);
+        } else if !nvcc_cache_entry_satisfies_invocation(&parsed, &meta) {
+            tracing::warn!(
+                "nvcc cache entry for {} lacks artifacts required by this invocation, evicting",
+                crate_name
+            );
+            let _ = store.remove_entry(&cache_key);
+        } else if let Some(code) = restore_nvcc_hit(
+            &store,
+            &parsed,
+            &meta,
+            config,
+            &crate_name,
+            &event_root,
+            start,
+            key_ms,
+            lookup_ms,
+            &cache_key,
+            EventResult::LocalHit,
+        )? {
+            return Ok(code);
+        }
+    }
+
+    // ── Remote cache lookup (via daemon) ─────────────────────────
+    if config.remote.is_some() {
+        let entry_dir = store.entry_dir(&cache_key);
+        if let Some(result) = crate::daemon::send_remote_check(config, &cache_key, &entry_dir, &crate_name)
+            && result.found
+            && let Ok(Some(meta)) = store.get(&cache_key)
+            && nvcc_cache_entry_satisfies_invocation(&parsed, &meta)
+        {
+            let event_result = if result.prefetched {
+                EventResult::PrefetchHit
+            } else {
+                EventResult::RemoteHit
+            };
+            if let Some(code) = restore_nvcc_hit(
+                &store,
+                &parsed,
+                &meta,
+                config,
+                &crate_name,
+                &event_root,
+                start,
+                key_ms,
+                lookup_ms,
+                &cache_key,
+                event_result,
+            )? {
+                return Ok(code);
+            }
+        }
+    }
+
+    // ── Cache miss — compile, then store ─────────────────────────
+    let compile_start = std::time::Instant::now();
+    let result = match compiler.execute(&parsed) {
+        Ok(r) => r,
+        Err(e) => {
+            return nvcc_passthrough_with_event(
+                config,
+                &parsed,
+                &crate_name,
+                &event_root,
+                start,
+                format!("compiler spawn failed: {e}"),
+            );
+        }
+    };
+    let compile_time_ms = compile_start.elapsed().as_millis() as u64;
+
+    if !result.stdout.is_empty() {
+        print!("{}", result.stdout);
+    }
+    if !result.stderr.is_empty() {
+        eprint!("{}", result.stderr);
+    }
+
+    let store_start = std::time::Instant::now();
+    let mut store_put = StorePutResult::default();
+    if result.exit_code == 0 && !result.artifacts.is_empty() {
+        let depinfo_anchor = nvcc_depinfo_anchor(&parsed);
+        if let Some(anchor) = depinfo_anchor.as_deref() {
+            rewrite_depinfo_outputs(&result.artifacts, anchor, link::DepInfoMode::Relativize);
+        }
+
+        let target = parsed.cache_target_arch();
+        let store_files = result.artifacts.store_files();
+        match store.put_with_compile_time(
+            &cache_key,
+            &crate_name,
+            &[], // crate_types: n/a for nvcc objects
+            &[], // features: n/a
+            &target,
+            "", // profile: n/a (opt level is in the key)
+            &store_files,
+            &result.stdout,
+            &result.stderr,
+            compile_time_ms,
+        ) {
+            Ok(result) => store_put = result,
+            Err(e) => tracing::warn!("failed to store nvcc cache entry for {}: {}", crate_name, e),
+        }
+
+        if let Some(anchor) = depinfo_anchor.as_deref() {
+            rewrite_depinfo_outputs(&result.artifacts, anchor, link::DepInfoMode::Expand);
+        }
+
+        // Async upload to remote (if configured) — compiler-agnostic.
+        if config.remote.is_some() {
+            let entry_dir = store.entry_dir(&cache_key);
+            if let Err(e) =
+                crate::daemon::send_upload_job(config, &cache_key, &entry_dir, &crate_name)
+            {
+                tracing::warn!("failed to send nvcc upload job to daemon: {}", e);
+            }
+        }
+    }
+    let store_ms = store_start.elapsed().as_millis() as u64;
+
+    let elapsed = start.elapsed().as_millis() as u64;
+    let size = result.artifacts.total_size();
+    let event_result = event_result_for_store_put(store_put);
+    log_event_with_store_stats(
+        config,
+        &event_root,
+        &crate_name,
+        event_result,
+        elapsed,
+        compile_time_ms,
+        size,
+        &cache_key,
+        key_ms,
+        FileHashStats::default(),
+        lookup_ms,
+        0,
+        store_ms,
+        store_put,
+    );
+    print_progress(&crate_name, event_result, elapsed, size);
+    Ok(result.exit_code)
+}
+
+/// Restore an nvcc cache hit (local or remote) and log it. Returns
+/// `Some(exit_code)` when the restore succeeded (caller returns it), or
+/// `None` when it failed and the caller should fall through to recompile.
+#[allow(clippy::too_many_arguments)]
+fn restore_nvcc_hit(
+    store: &Store,
+    parsed: &crate::compiler::nvcc::NvccArgs,
+    meta: &crate::store::EntryMeta,
+    config: &Config,
+    crate_name: &str,
+    event_root: &str,
+    start: std::time::Instant,
+    key_ms: u64,
+    lookup_ms: u64,
+    cache_key: &str,
+    event_result: EventResult,
+) -> Result<Option<i32>> {
+    let restore_start = std::time::Instant::now();
+    if let Err(e) = restore_nvcc_from_cache(store, parsed, meta) {
+        tracing::warn!("restoring nvcc cache hit for {} failed: {} — recompiling", crate_name, e);
+        return Ok(None);
+    }
+    let restore_ms = restore_start.elapsed().as_millis() as u64;
+    let elapsed = start.elapsed().as_millis() as u64;
+    let size: u64 = meta.files.iter().map(|f| f.size).sum();
+    tracing::debug!(
+        "nvcc {} for {} ({})",
+        progress_label(event_result, 1).unwrap_or("hit"),
+        crate_name,
+        &cache_key[..16]
+    );
+    log_event(
+        config,
+        event_root,
+        crate_name,
+        event_result,
+        elapsed,
+        meta.compile_time_ms,
+        size,
+        cache_key,
+        key_ms,
+        lookup_ms,
+        restore_ms,
+        0,
+    );
+    print_progress(crate_name, event_result, elapsed, size);
+    if !meta.stdout.is_empty() {
+        print!("{}", meta.stdout);
+    }
+    if !meta.stderr.is_empty() {
+        eprint!("{}", meta.stderr);
+    }
+    Ok(Some(0))
+}
+
+/// Whether a stored entry covers what this nvcc invocation needs: an
+/// object, and a `.d` sidecar iff the invocation requested dep-info.
+fn nvcc_cache_entry_satisfies_invocation(
+    parsed: &crate::compiler::nvcc::NvccArgs,
+    meta: &crate::store::EntryMeta,
+) -> bool {
+    let has_object = meta
+        .files
+        .iter()
+        .any(|file| classify_by_filename(&file.name) == ArtifactKind::Object);
+    let has_depinfo = meta
+        .files
+        .iter()
+        .any(|file| classify_by_filename(&file.name) == ArtifactKind::DepInfo);
+    has_object && (parsed.depinfo_output_path().is_none() || has_depinfo)
+}
+
+/// Anchor for relativizing/expanding nvcc dep-info paths: the directory the
+/// object (and its `.d`) is written to.
+fn nvcc_depinfo_anchor(parsed: &crate::compiler::nvcc::NvccArgs) -> Option<PathBuf> {
+    parsed.depinfo_output_path()?;
+    let object = parsed.object_output_path()?;
+    Some(
+        object
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    )
+}
+
+fn nvcc_event_root(parsed: &crate::compiler::nvcc::NvccArgs) -> String {
+    event_root_string(event_root_override().or_else(|| {
+        parsed
+            .sources
+            .first()
+            .and_then(|s| s.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+    }))
+}
+
+/// Restore cached nvcc artifacts to this invocation's output paths.
+fn restore_nvcc_from_cache(
+    store: &Store,
+    parsed: &crate::compiler::nvcc::NvccArgs,
+    meta: &crate::store::EntryMeta,
+) -> Result<()> {
+    let depinfo_anchor = nvcc_depinfo_anchor(parsed).unwrap_or_else(|| PathBuf::from("."));
+    let platform = platform::current();
+
+    for cached in &meta.files {
+        let kind = classify_by_filename(&cached.name);
+        let target = match kind {
+            ArtifactKind::Object => parsed
+                .object_output_path()
+                .context("nvcc restore: cannot determine object output path")?,
+            ArtifactKind::DepInfo => match parsed.depinfo_output_path() {
+                Some(path) => path,
+                None => {
+                    tracing::debug!(
+                        "nvcc restore: cached dep-info {} not requested; skipping",
+                        cached.name
+                    );
+                    continue;
+                }
+            },
+            _ => {
+                tracing::debug!(
+                    "nvcc restore: cached artifact {} has unsupported kind {:?}; skipping",
+                    cached.name,
+                    kind
+                );
+                continue;
+            }
+        };
+
+        materialize_cached_artifact(
+            store,
+            cached,
+            &target,
+            kind,
+            &depinfo_anchor,
+            &*platform,
+            "nvcc restore",
+        )?;
+    }
+    Ok(())
+}
+
+/// Run an nvcc invocation without caching — via the configured fallback
+/// wrapper (`<fallback> <nvcc> <args>`) if set and on PATH, else a plain
+/// passthrough. Propagates stdout / stderr / exit.
+fn nvcc_passthrough(
+    parsed: &crate::compiler::nvcc::NvccArgs,
+    fallback: Option<&str>,
+) -> Result<PassthroughOutput> {
+    if let Some(fb) = fallback {
+        let mut cmd = std::process::Command::new(fb);
+        cmd.arg(&parsed.program);
+        cmd.args(&parsed.rest);
+        if let Some(output) = run_fallback(cmd, fb)? {
+            return Ok(output);
+        }
+    }
+    crate::opcounts::record_compiler_run();
+    let status = std::process::Command::new(&parsed.program)
+        .args(&parsed.rest)
+        .status()
+        .with_context(|| format!("executing {}", parsed.program))?;
+    Ok(PassthroughOutput {
+        exit_code: status.code().unwrap_or(1),
+        fallback: false,
+    })
+}
+
+fn nvcc_passthrough_with_event<R: Into<String>>(
+    config: &Config,
+    parsed: &crate::compiler::nvcc::NvccArgs,
+    crate_name: &str,
+    root: &str,
+    start: std::time::Instant,
+    reason: R,
+) -> Result<i32> {
+    let output = nvcc_passthrough(parsed, config.fallback.as_deref())?;
+    log_passthrough_event(
+        config,
+        root,
+        crate_name,
+        start.elapsed().as_millis() as u64,
+        reason.into(),
+        &output,
+    );
+    Ok(output.exit_code)
 }
 
 /// Run kache in RUSTC_WRAPPER mode.

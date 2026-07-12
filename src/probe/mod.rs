@@ -53,7 +53,11 @@ use std::process::Command;
 /// struct's shape or the probe logic changes in a way that would make
 /// an old on-disk record wrong: a mismatch turns the record into a
 /// cache miss (re-probe), never a wrong hit.
-pub const PROBE_SCHEMA_VERSION: u32 = 4;
+///
+/// v5 adds [`ResolvedConfig::host_version_line`] for the nvcc prober
+/// (nvcc drives a host C++ compiler whose version co-determines the
+/// object, so it is folded into the key alongside nvcc's own version).
+pub const PROBE_SCHEMA_VERSION: u32 = 5;
 
 /// The memoized result of probing a compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +76,19 @@ pub struct ResolvedConfig {
     /// the driver's fully-expanded `-cc1` line with host-local paths
     /// sentinelled (see [`resolve`]). `None` when `-###` produced no
     /// resolvable compile line.
+    ///
+    /// For the nvcc prober this instead holds the path-free flag tokens of
+    /// the `nvcc --dryrun` subcommand set (arch/gencode/CUDA defines) — a
+    /// stable, machine-independent signature of what nvcc will dispatch.
     pub resolved_tokens: Option<Vec<String>>,
+    /// First `--version` line of the **host** compiler nvcc drives
+    /// (`gcc`/`clang`/`cl`), captured by the nvcc prober only. A host-cc
+    /// upgrade changes the emitted object even when nvcc itself is
+    /// unchanged, so this is folded into the nvcc cache key. `None` for
+    /// every non-nvcc prober (and when the host compiler can't be
+    /// resolved from `--dryrun`).
+    #[serde(default)]
+    pub host_version_line: Option<String>,
 }
 
 /// What to probe.
@@ -155,7 +171,159 @@ impl Prober for CcProber {
                 req.windows_aware,
                 req.per_tu_paths,
             ),
+            host_version_line: None,
         })
+    }
+}
+
+/// Host-compiler command names nvcc may dispatch as the C++ front/back end.
+/// In `nvcc --dryrun` output, everything else that runs is either an
+/// nvcc-internal subtool (cicc / ptxas / cudafe++ / …) or a shell builtin;
+/// the binary whose `--version` co-determines the object is one of these.
+const NVCC_HOST_COMPILERS: &[&str] =
+    &["gcc", "g++", "cc", "c++", "clang", "clang++", "cl", "cl.exe"];
+
+/// Prober for the CUDA `nvcc` driver.
+///
+/// Captures three things the nvcc cache key needs and that depend only on
+/// the toolchain (not the translation unit), so they are memoized once per
+/// build like [`CcProber`]:
+/// 1. nvcc's own version (`nvcc --version`).
+/// 2. the **host** compiler's version — nvcc drives gcc/clang/cl, and a
+///    host upgrade changes the object, so it must move the key.
+/// 3. a path-free flag signature of the `nvcc --dryrun` subcommand set
+///    (arch/gencode/CUDA defines), stored in `resolved_tokens`.
+pub struct NvccProber;
+
+impl Prober for NvccProber {
+    fn id(&self) -> &'static str {
+        "nvcc"
+    }
+
+    fn probe(&self, req: &ProbeRequest<'_>) -> Result<ResolvedConfig> {
+        // nvcc identity — `nvcc --version`. The informative line is the
+        // `Cuda compilation tools, release 12.4, V12.4.131` line; fall back
+        // to the whole output joined if the format ever changes.
+        let output = Command::new(req.compiler)
+            .arg("--version")
+            .output()
+            .with_context(|| format!("running `{} --version`", req.compiler))?;
+        if !output.status.success() {
+            anyhow::bail!("`{} --version` exited {}", req.compiler, output.status);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let version_line = stdout
+            .lines()
+            .find(|l| l.contains("release") || l.starts_with('V'))
+            .or_else(|| stdout.lines().next())
+            .unwrap_or("unknown")
+            .trim()
+            .to_string();
+        let compiler_name = Path::new(req.compiler)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(req.compiler)
+            .to_string();
+
+        let (resolved_tokens, host_version_line) = nvcc_resolve_dryrun(req.compiler, req.args);
+
+        Ok(ResolvedConfig {
+            schema_version: PROBE_SCHEMA_VERSION,
+            prober: self.id().to_string(),
+            compiler_name,
+            version_line,
+            resolved_tokens,
+            host_version_line,
+        })
+    }
+}
+
+/// Run `nvcc --dryrun <args>` and reduce it to (path-free flag signature,
+/// host-compiler version line).
+///
+/// `--dryrun` prints the fully-resolved subcommand list (cicc / ptxas /
+/// cudafe++ / host cc) **to stderr** without running anything. Each line is
+/// prefixed `#$ `; interleaved `VAR=value` lines set env for later steps.
+/// Returns `(None, None)` on any failure — a missing nvcc, a non-zero exit,
+/// unparsable output. The probe degrades gracefully; it never turns a
+/// dryrun hiccup into a hard error (the key simply loses the extra signal).
+fn nvcc_resolve_dryrun(compiler: &str, args: &[String]) -> (Option<Vec<String>>, Option<String>) {
+    let output = match Command::new(compiler).arg("--dryrun").args(args).output() {
+        Ok(o) => o,
+        Err(_) => return (None, None),
+    };
+    // nvcc writes --dryrun to stderr on Unix, stdout on Windows; scan both.
+    let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
+
+    let mut flag_tokens: Vec<String> = Vec::new();
+    let mut host_compiler: Option<String> = None;
+    for line in text.lines() {
+        let Some(cmd) = line.strip_prefix("#$ ") else {
+            continue;
+        };
+        let cmd = cmd.trim();
+        // Skip pure env-var assignment lines (`CICC_PATH=/…`).
+        if cmd.split(' ').next().is_some_and(is_env_assignment) {
+            continue;
+        }
+        let mut toks = cmd.split_whitespace();
+        let Some(exe) = toks.next() else { continue };
+        let exe_name = crate::compiler::command_basename(exe)
+            .map(crate::compiler::strip_windows_exe_suffix)
+            .unwrap_or(exe);
+        // Remember the first host-compiler command we see.
+        if host_compiler.is_none() && NVCC_HOST_COMPILERS.contains(&exe_name) {
+            host_compiler = Some(exe.to_string());
+        }
+        // Collect path-free flag tokens (arch/gencode/CUDA defines). A
+        // token bearing a path separator embeds a machine-local or
+        // temp-dir path and must not enter the key; drop it. Bare
+        // positional tokens (intermediate filenames) don't start with `-`
+        // and are dropped too.
+        for tok in cmd.split_whitespace() {
+            if tok.starts_with('-') && !tok.contains('/') && !tok.contains('\\') {
+                flag_tokens.push(tok.to_string());
+            }
+        }
+    }
+
+    let host_version_line = host_compiler.and_then(|hc| {
+        let out = Command::new(&hc).arg("--version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("unknown")
+                .trim()
+                .to_string(),
+        )
+    });
+
+    let tokens = if flag_tokens.is_empty() {
+        None
+    } else {
+        Some(flag_tokens)
+    };
+    (tokens, host_version_line)
+}
+
+/// Is `token` an `NVVAR=value` env assignment nvcc emits in `--dryrun`
+/// output (uppercase/underscore name followed by `=`), as opposed to a
+/// real subcommand?
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
+        None => false,
     }
 }
 
@@ -239,6 +407,7 @@ mod tests {
                 compiler_name: "fake".to_string(),
                 version_line: "fake 1.0".to_string(),
                 resolved_tokens: None,
+                host_version_line: None,
             })
         }
     }

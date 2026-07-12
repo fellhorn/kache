@@ -630,6 +630,8 @@ fn run_wrapper_mode(args: &[String]) -> Result<()> {
         wrapper::run(&config, args)?
     } else if adapter.id() == compiler::cc::CC_ID {
         wrapper::run_cc(&config, args)?
+    } else if adapter.id() == compiler::nvcc::NVCC_ID {
+        wrapper::run_nvcc(&config, args)?
     } else {
         anyhow::bail!(
             "detected compiler adapter {} ({}) has no wrapper dispatch",

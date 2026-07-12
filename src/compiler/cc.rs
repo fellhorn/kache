@@ -1115,12 +1115,12 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
 // `source-map`s them, or a future `/proc/self/cwd/..` scheme resolves the
 // common-root case; see #485). These strings are also folded into the cc cache
 // key, so changing them is covered by the `CACHE_KEY_VERSION` bump.
-const CC_ROOT_SENTINEL: &str = "/kache/cc-root";
+pub(crate) const CC_ROOT_SENTINEL: &str = "/kache/cc-root";
 #[cfg(target_os = "linux")]
-const CC_BUILD_SENTINEL: &str = "/proc/self/cwd";
+pub(crate) const CC_BUILD_SENTINEL: &str = "/proc/self/cwd";
 #[cfg(not(target_os = "linux"))]
-const CC_BUILD_SENTINEL: &str = "/kache/cc-build";
-const CC_SOURCE_SENTINEL: &str = "/kache/cc-source";
+pub(crate) const CC_BUILD_SENTINEL: &str = "/kache/cc-build";
+pub(crate) const CC_SOURCE_SENTINEL: &str = "/kache/cc-source";
 /// Target for a user-declared `KACHE_BASE_DIR` (ccache `CCACHE_BASEDIR`
 /// analog). Shares the spelling with the rustc `<BASE_DIR>` target (same
 /// concept, compiler-independent) and stays distinct from the derived roots so
@@ -1138,9 +1138,9 @@ const CC_BASE_SENTINEL: &str = "/kache/base-dir";
 const CC_SDKROOT_SENTINEL: &str = "/kache/sdkroot";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CcPrefixMap {
-    from: String,
-    to: &'static str,
+pub(crate) struct CcPrefixMap {
+    pub(crate) from: String,
+    pub(crate) to: &'static str,
 }
 
 /// Resolve the target architecture for the cache key: an explicit
@@ -3093,7 +3093,7 @@ fn parse_cc_normalize_toggle(value: Option<&str>) -> bool {
 ///   time-dependent key, so a stale wall-clock object is very unlikely to be
 ///   reused (best-effort, not a guarantee: two probes landing in the same
 ///   second expand identically, so a cross-second cold store can still be hit).
-fn effective_source_date_epoch() -> Option<std::ffi::OsString> {
+pub(crate) fn effective_source_date_epoch() -> Option<std::ffi::OsString> {
     resolve_source_date_epoch(
         std::env::var_os("SOURCE_DATE_EPOCH"),
         source_date_epoch_passthrough(),
@@ -3204,7 +3204,7 @@ fn cc_prefix_maps_for(parsed: &CcArgs, cwd: &Path) -> Vec<CcPrefixMap> {
 ///   non-degenerate prefix. Prefix maps apply longest-first, so the split maps
 ///   (more specific) win for the build/source paths while `<CC_ROOT>` covers the
 ///   rest.
-fn push_cwd_source_roots(
+pub(crate) fn push_cwd_source_roots(
     roots: &mut Vec<(PathBuf, &'static str)>,
     cwd_abs: &Path,
     source_parent: &Path,
@@ -3257,7 +3257,7 @@ fn has_normal_component(path: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-fn prefix_maps_from_roots<I>(roots: I) -> Vec<CcPrefixMap>
+pub(crate) fn prefix_maps_from_roots<I>(roots: I) -> Vec<CcPrefixMap>
 where
     I: IntoIterator<Item = (PathBuf, &'static str)>,
 {
@@ -3273,7 +3273,7 @@ where
     maps
 }
 
-fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -3281,7 +3281,7 @@ fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn canonicalize_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -3336,7 +3336,7 @@ fn common_is_temp_dir(common: &Path) -> bool {
 /// compiler's single-application `-ffile-prefix-map`. Single-pass matches the
 /// compiler's semantics and is identical to the old behavior for the normal case
 /// of non-overlapping absolute source prefixes.
-fn apply_cc_prefix_maps_to_bytes(bytes: Vec<u8>, prefix_maps: &[CcPrefixMap]) -> Vec<u8> {
+pub(crate) fn apply_cc_prefix_maps_to_bytes(bytes: Vec<u8>, prefix_maps: &[CcPrefixMap]) -> Vec<u8> {
     // Most-specific (longest source) first so it wins at any position where two
     // sources overlap. (`cc_prefix_maps` already sorts this way; re-sort here so
     // callers passing ad-hoc maps get the same precedence.)
@@ -3363,7 +3363,7 @@ fn apply_cc_prefix_maps_to_bytes(bytes: Vec<u8>, prefix_maps: &[CcPrefixMap]) ->
 /// The compiler receives the broadest map first and the most specific
 /// last, mirroring rustc remap ordering. The byte-normalizer above
 /// applies most-specific first.
-fn file_prefix_map_args(prefix_maps: &[CcPrefixMap]) -> Vec<String> {
+pub(crate) fn file_prefix_map_args(prefix_maps: &[CcPrefixMap]) -> Vec<String> {
     prefix_maps
         .iter()
         .rev()

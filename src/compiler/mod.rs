@@ -23,6 +23,7 @@ use crate::link::LinkStrategy;
 
 pub mod cc;
 pub mod flags;
+pub mod nvcc;
 pub mod platform;
 pub mod rustc;
 
@@ -333,6 +334,13 @@ pub fn classify_by_filename(name: &str) -> ArtifactKind {
         "dylib" | "so" | "dll" => ArtifactKind::DynamicLibrary,
         "dwo" | "pdb" | "dSYM" => ArtifactKind::DebugSidecar,
         "exe" => ArtifactKind::Executable,
+        // CUDA device artifacts (nvcc). Immutable, linker/loader inputs —
+        // treated as opaque `Other` (safe default: hardlink, no
+        // post-processing) until a future phase caches them as primary
+        // outputs.
+        "ptx" => ArtifactKind::Other("ptx"),
+        "cubin" => ArtifactKind::Other("cubin"),
+        "fatbin" => ArtifactKind::Other("fatbin"),
         "" => ArtifactKind::Other("extensionless"),
         _ => ArtifactKind::Other("unknown-ext"),
     }
@@ -569,7 +577,7 @@ pub trait Compiler {
 /// Registration is deliberately concrete and local: adding an adapter means
 /// adding its module-owned descriptor here, with no broad enum of possible
 /// future tool kinds.
-pub const COMPILER_ADAPTERS: &[CompilerAdapter] = &[rustc::ADAPTER, cc::ADAPTER];
+pub const COMPILER_ADAPTERS: &[CompilerAdapter] = &[rustc::ADAPTER, cc::ADAPTER, nvcc::ADAPTER];
 
 /// Detect which compiler adapter an argv vector is invoking.
 ///

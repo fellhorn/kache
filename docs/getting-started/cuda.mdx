@@ -1,0 +1,65 @@
+---
+title: CUDA (nvcc) caching
+description: Wrap the nvcc CUDA compiler for local and remote object-compile caching.
+---
+
+# CUDA (nvcc) caching
+
+kache can wrap NVIDIA's `nvcc` CUDA compiler. Like the [C/C++ path](/docs/getting-started/c-cpp), it is intentionally conservative: if kache cannot model an invocation safely, it passes through to the real compiler.
+
+Unlike C/C++ caching (local-only today), CUDA caching is **remote-enabled from the start** — nvcc objects are shared over S3 the same way rustc's are.
+
+## Setup
+
+For CMake:
+
+```sh
+export CUDACXX="kache nvcc"
+# or, non-invasively, as a launcher:
+cmake -DCMAKE_CUDA_COMPILER_LAUNCHER=kache ...
+```
+
+For Make / build scripts that honor `NVCC`:
+
+```sh
+export NVCC="kache nvcc"
+```
+
+kache recognizes the `nvcc` command (with or without a path prefix, and `nvcc.exe`).
+
+## What is cached
+
+kache caches the **single-source `-c` device compile as a whole**:
+
+```sh
+nvcc -c src/kernel.cu -o build/kernel.o -arch=sm_80
+```
+
+nvcc is a *driver* — one `-c` invocation fans out to `cudafe++`, one `cicc` + `ptxas` pair per GPU architecture, `fatbinary`, and the host C++ compiler. kache caches the whole invocation as one entry: on a miss it runs nvcc end-to-end and stores the final object; on a hit it restores the object (and its `.d` dep-info sidecar, when requested) and skips the entire toolchain.
+
+### Why the key is sound
+
+`nvcc -E` is **not** a safe cache key: it always defines `__CUDA_ARCH__`, so host-only code guarded by `#ifndef __CUDA_ARCH__` is invisible in its output — two different sources could preprocess identically. kache does not hash preprocessed output. The key is built from:
+
+- nvcc's version **and** the host compiler's version (a host-cc upgrade changes the object);
+- the modeled, portable flags — compile mode, GPU `-arch` / `-gencode` / `-code`, `-std`, `-O`, defines, and the verbatim `-Xcompiler` / `-Xptxas` forwarding flags;
+- the **dependency closure**: the raw content of the source plus every header `nvcc -M` reports. Hashing raw *contents* (not preprocessed output) captures host-only `#ifndef __CUDA_ARCH__` code regardless of preprocessing visibility, so any source or header edit invalidates the object.
+
+## Remote / cross-machine sharing
+
+nvcc objects are portable across machines and checkouts: kache injects host `-ffile-prefix-map` rules (via `-Xcompiler`) that strip clone-local build and source roots, and pins `SOURCE_DATE_EPOCH` so `__DATE__` / `__TIME__` are stable. The same source built at two different absolute paths produces a byte-identical object and the same cache key.
+
+Path normalization is on by default; disable it with `KACHE_NVCC_PATH_NORMALIZE=0` (keys become machine-local).
+
+## What passes through
+
+Anything kache does not model runs the real nvcc uncached, including:
+
+- link / device-link (`-dlink`) mode, `--lib`, multi-source compiles;
+- standalone `-ptx` / `-cubin` / `-fatbin` / `--optix-ir` emission;
+- relocatable / separable device code (`-rdc=true`, `-dc`);
+- device debug (`-G`) and `native` GPU archs — refused because they are not yet remote-portable;
+- `-keep` / `--save-temps`, profiling (`--time`), response files (`@file`);
+- any flag kache's allow-list does not recognize.
+
+To opt an unmodeled-but-safe flag into caching, add it to the cc allow-list (`[cc] extra_allowlist_flags` or `KACHE_CC_EXTRA_ALLOWLIST_FLAGS`), which the nvcc adapter also honors. List explicit flag values, never host-resolved ones like `native`.
