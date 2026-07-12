@@ -8,6 +8,12 @@ use std::time::Duration;
 
 use crate::config::RemoteConfig;
 
+// The ergonomic `get`/`head`/`put` helpers on an object store live on the
+// `ObjectStoreExt` extension trait in object_store 0.14 (the core `ObjectStore`
+// trait exposes only the `*_opts` variants + `list`).
+#[cfg(any(feature = "gcp", feature = "azure"))]
+use object_store::ObjectStoreExt;
+
 /// Result of a download operation with timing breakdown.
 pub struct DownloadResult {
     pub format: &'static str,
@@ -112,6 +118,341 @@ pub async fn create_s3_client(
     Ok(aws_sdk_s3::Client::from_conf(s3_config.build()))
 }
 
+/// Buffered object body plus the request/body timing split the download
+/// telemetry ([`DownloadResult`]) reports. `request_ms` covers the round-trip
+/// to first response (headers); `body_ms` covers draining the body.
+pub struct GetBody {
+    pub bytes: bytes::Bytes,
+    pub request_ms: u64,
+    pub body_ms: u64,
+}
+
+/// A configured remote object-store client.
+///
+/// `S3` is the always-on `aws-sdk-s3` path (AWS + every S3-compatible store:
+/// MinIO, Ceph, R2, …). `Cloud` wraps an `object_store` backend for GCS/Azure
+/// and only exists when the `gcp`/`azure` feature is compiled. All higher-level
+/// remote logic ([`crate::remote_layout::RemoteLayout`] + the manifest/shard
+/// helpers below) is expressed against these backend-agnostic primitives, so
+/// the pack/extract/integrity code is shared verbatim across backends.
+///
+/// `bucket` is threaded through every method for the S3 arm; the `Cloud` arm
+/// ignores it because `object_store` bakes the bucket/container into the store
+/// at construction time.
+#[derive(Clone, Debug)]
+pub enum RemoteClient {
+    S3(aws_sdk_s3::Client),
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    Cloud(std::sync::Arc<dyn object_store::ObjectStore>),
+}
+
+impl RemoteClient {
+    /// HEAD-equivalent existence check for `key`. A missing object is `Ok(false)`,
+    /// not an error (mirrors the S3 `head_object` 404 handling).
+    pub async fn exists(&self, bucket: &str, key: &str) -> Result<bool> {
+        match self {
+            RemoteClient::S3(client) => {
+                match client.head_object().bucket(bucket).key(key).send().await {
+                    Ok(_) => Ok(true),
+                    Err(e) => {
+                        let http_status = e.raw_response().map(|r| r.status().as_u16());
+                        let err = e.into_service_error();
+                        if crate::remote_layout::is_missing_head_object(&err) {
+                            Ok(false)
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "S3 head_object error for s3://{bucket}/{key}: {}",
+                                crate::remote_layout::describe_head_object_error(&err, http_status)
+                            ))
+                        }
+                    }
+                }
+            }
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            RemoteClient::Cloud(store) => {
+                match store.head(&object_store::path::Path::from(key)).await {
+                    Ok(_) => Ok(true),
+                    Err(object_store::Error::NotFound { .. }) => Ok(false),
+                    Err(e) => {
+                        Err(anyhow::Error::new(e)
+                            .context(format!("head object {key} in cloud store")))
+                    }
+                }
+            }
+        }
+    }
+
+    /// GET an object that is expected to exist (the large entry pack). A 404 is
+    /// mapped to an [`crate::remote_layout::EntryNotFound`] error so callers can
+    /// downcast and take the clean-miss path instead of treating it as a
+    /// transfer failure (#485 Phase 0).
+    pub async fn get_required(&self, bucket: &str, key: &str) -> Result<GetBody> {
+        match self {
+            RemoteClient::S3(client) => {
+                let request_start = std::time::Instant::now();
+                let resp = client
+                    .get_object()
+                    .bucket(bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        if crate::remote_layout::is_missing_get_object(&e) {
+                            anyhow::Error::new(crate::remote_layout::EntryNotFound)
+                                .context(format!("object not found (GET 404): s3://{bucket}/{key}"))
+                        } else {
+                            anyhow::Error::new(e).context("downloading object from S3")
+                        }
+                    })?;
+                let request_ms = request_start.elapsed().as_millis() as u64;
+
+                let body_start = std::time::Instant::now();
+                let body = resp
+                    .body
+                    .collect()
+                    .await
+                    .context("reading object response body")?;
+                let body_ms = body_start.elapsed().as_millis() as u64;
+
+                Ok(GetBody {
+                    bytes: body.into_bytes(),
+                    request_ms,
+                    body_ms,
+                })
+            }
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            RemoteClient::Cloud(store) => {
+                let request_start = std::time::Instant::now();
+                let result = store
+                    .get(&object_store::path::Path::from(key))
+                    .await
+                    .map_err(|e| match e {
+                        object_store::Error::NotFound { .. } => {
+                            anyhow::Error::new(crate::remote_layout::EntryNotFound)
+                                .context(format!("object not found (404): {key}"))
+                        }
+                        other => {
+                            anyhow::Error::new(other).context("downloading object from cloud store")
+                        }
+                    })?;
+                let request_ms = request_start.elapsed().as_millis() as u64;
+
+                let body_start = std::time::Instant::now();
+                let bytes = result
+                    .bytes()
+                    .await
+                    .context("reading object body from cloud store")?;
+                let body_ms = body_start.elapsed().as_millis() as u64;
+
+                Ok(GetBody {
+                    bytes,
+                    request_ms,
+                    body_ms,
+                })
+            }
+        }
+    }
+
+    /// GET a small metadata object (manifest / shard). Returns `Ok(None)` on a
+    /// 404. Enforces the [`MAX_METADATA_BYTES`] cap *before* draining the body,
+    /// so a hostile remote can't force a huge allocation on the fan-out-heavy
+    /// prefetch/plan path.
+    pub async fn get_metadata(&self, bucket: &str, key: &str) -> Result<Option<bytes::Bytes>> {
+        match self {
+            RemoteClient::S3(client) => {
+                match client.get_object().bucket(bucket).key(key).send().await {
+                    Ok(resp) => {
+                        reject_oversized_metadata("metadata", resp.content_length())?;
+                        let body = resp
+                            .body
+                            .collect()
+                            .await
+                            .context("reading metadata response body")?;
+                        Ok(Some(body.into_bytes()))
+                    }
+                    Err(e) => {
+                        if crate::remote_layout::is_missing_get_object(&e) {
+                            Ok(None)
+                        } else {
+                            Err(anyhow::Error::new(e).context("downloading metadata from S3"))
+                        }
+                    }
+                }
+            }
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            RemoteClient::Cloud(store) => {
+                match store.get(&object_store::path::Path::from(key)).await {
+                    Ok(result) => {
+                        reject_oversized_metadata("metadata", Some(result.meta.size as i64))?;
+                        let bytes = result
+                            .bytes()
+                            .await
+                            .context("reading metadata body from cloud store")?;
+                        Ok(Some(bytes))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Err(e) => {
+                        Err(anyhow::Error::new(e).context("downloading metadata from cloud store"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// PUT an object. `content_type` is set on the S3 arm (cosmetic metadata for
+    /// JSON objects); the cloud arm stores the bytes without a content type,
+    /// which is irrelevant here because kache addresses objects by key.
+    pub async fn put(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            RemoteClient::S3(client) => {
+                let mut req = client
+                    .put_object()
+                    .bucket(bucket)
+                    .key(key)
+                    .body(body.into());
+                if let Some(ct) = content_type {
+                    req = req.content_type(ct);
+                }
+                req.send().await.context("uploading object to S3")?;
+                Ok(())
+            }
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            RemoteClient::Cloud(store) => {
+                let _ = content_type;
+                store
+                    .put(
+                        &object_store::path::Path::from(key),
+                        object_store::PutPayload::from(body),
+                    )
+                    .await
+                    .context("uploading object to cloud store")?;
+                Ok(())
+            }
+        }
+    }
+
+    /// List every full object key under `prefix`.
+    pub async fn list_prefix(&self, bucket: &str, prefix: &str) -> Result<Vec<String>> {
+        match self {
+            RemoteClient::S3(client) => {
+                let mut keys = Vec::new();
+                let mut continuation_token: Option<String> = None;
+                loop {
+                    let mut req = client.list_objects_v2().bucket(bucket).prefix(prefix);
+                    if let Some(token) = &continuation_token {
+                        req = req.continuation_token(token);
+                    }
+                    let resp = req.send().await.context("listing objects from S3")?;
+                    for obj in resp.contents() {
+                        if let Some(key) = obj.key() {
+                            keys.push(key.to_string());
+                        }
+                    }
+                    // A truncated response must carry a continuation token. Some
+                    // non-AWS S3 implementations (MinIO/Ceph RGW/R2/proxies) have
+                    // emitted is_truncated=true with a missing/empty token; treat
+                    // that as end-of-pagination rather than re-listing page 1
+                    // forever.
+                    match resp.next_continuation_token() {
+                        Some(token) if resp.is_truncated == Some(true) && !token.is_empty() => {
+                            continuation_token = Some(token.to_string());
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(keys)
+            }
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            RemoteClient::Cloud(store) => {
+                use futures::StreamExt;
+                // object_store's list auto-paginates internally, so no manual
+                // continuation-token loop (and no empty-token guard) is needed.
+                let mut stream = store.list(Some(&object_store::path::Path::from(prefix)));
+                let mut keys = Vec::new();
+                while let Some(meta) = stream.next().await {
+                    let meta = meta.context("listing objects from cloud store")?;
+                    keys.push(meta.location.as_ref().to_string());
+                }
+                Ok(keys)
+            }
+        }
+    }
+}
+
+/// Build the remote client for the configured backend. S3 uses the tuned
+/// `aws-sdk-s3` path; GCS/Azure use `object_store` and require the matching
+/// Cargo feature — selecting one without it is a clean runtime error.
+pub async fn create_backend(remote: &RemoteConfig, pool_idle_secs: u64) -> Result<RemoteClient> {
+    match remote.backend {
+        crate::config::RemoteBackendKind::S3 => Ok(RemoteClient::S3(
+            create_s3_client(remote, pool_idle_secs).await?,
+        )),
+        #[cfg(feature = "gcp")]
+        crate::config::RemoteBackendKind::Gcs => create_gcs_backend(remote),
+        #[cfg(not(feature = "gcp"))]
+        crate::config::RemoteBackendKind::Gcs => anyhow::bail!(
+            "remote type \"gcs\" requires a kache build with the `gcp` feature \
+             (build/install kache with --features gcp)"
+        ),
+        #[cfg(feature = "azure")]
+        crate::config::RemoteBackendKind::Azure => create_azure_backend(remote),
+        #[cfg(not(feature = "azure"))]
+        crate::config::RemoteBackendKind::Azure => anyhow::bail!(
+            "remote type \"azure\" requires a kache build with the `azure` feature \
+             (build/install kache with --features azure)"
+        ),
+    }
+}
+
+/// GCS backend via `object_store`. Auth uses native GCP resolution:
+/// `from_env()` honors `GOOGLE_APPLICATION_CREDENTIALS` / `SERVICE_ACCOUNT` and
+/// falls back to the GCE/GKE metadata server (workload identity) when no static
+/// credentials are present. `KACHE_GCS_SA_KEY_PATH` / `KACHE_GCS_SA_KEY` are
+/// thin overrides for an explicit service-account JSON key.
+#[cfg(feature = "gcp")]
+fn create_gcs_backend(remote: &RemoteConfig) -> Result<RemoteClient> {
+    // object_store builds its reqwest client from `rustls-no-provider`, so the
+    // process-wide ring CryptoProvider must be installed first (same reason the
+    // planner client installs it). Idempotent.
+    crate::planner_client::ensure_crypto_provider();
+
+    let mut builder =
+        object_store::gcp::GoogleCloudStorageBuilder::from_env().with_bucket_name(&remote.bucket);
+    if let Ok(path) = std::env::var("KACHE_GCS_SA_KEY_PATH") {
+        builder = builder.with_service_account_path(path);
+    } else if let Ok(key) = std::env::var("KACHE_GCS_SA_KEY") {
+        builder = builder.with_service_account_key(key);
+    }
+    let store = builder.build().context("building GCS backend")?;
+    Ok(RemoteClient::Cloud(std::sync::Arc::new(store)))
+}
+
+/// Azure Blob backend via `object_store`. `bucket` maps to the container name.
+/// `from_env()` reads `AZURE_STORAGE_*`; managed/workload identity is used
+/// automatically when no static credentials are set. `KACHE_AZURE_ACCOUNT` and
+/// `KACHE_AZURE_USE_CLI` are thin overrides.
+#[cfg(feature = "azure")]
+fn create_azure_backend(remote: &RemoteConfig) -> Result<RemoteClient> {
+    crate::planner_client::ensure_crypto_provider();
+
+    let mut builder =
+        object_store::azure::MicrosoftAzureBuilder::from_env().with_container_name(&remote.bucket);
+    if let Ok(account) = std::env::var("KACHE_AZURE_ACCOUNT") {
+        builder = builder.with_account(account);
+    }
+    if std::env::var("KACHE_AZURE_USE_CLI").is_ok() {
+        builder = builder.with_use_azure_cli(true);
+    }
+    let store = builder.build().context("building Azure backend")?;
+    Ok(RemoteClient::Cloud(std::sync::Arc::new(store)))
+}
+
 const MANIFEST_PREFIX: &str = "_manifests";
 pub const MANIFEST_VERSION: &str = "v3";
 
@@ -162,34 +503,26 @@ fn reject_oversized_metadata(kind: &str, content_length: Option<i64>) -> Result<
 }
 
 pub async fn download_manifest(
-    client: &aws_sdk_s3::Client,
+    client: &RemoteClient,
     bucket: &str,
     prefix: &str,
     manifest_key: &str,
 ) -> Result<BuildManifest> {
     let object_key = format!("{prefix}/{MANIFEST_PREFIX}/{manifest_key}.json");
 
-    let resp = client
-        .get_object()
-        .bucket(bucket)
-        .key(&object_key)
-        .send()
+    // A missing manifest is an error here, not a clean miss: callers log it and
+    // skip manifest-driven prefetch (see daemon::monolithic_manifest_prefetch).
+    let bytes = client
+        .get_metadata(bucket, &object_key)
         .await
-        .context("downloading manifest from S3")?;
-
-    reject_oversized_metadata("manifest", resp.content_length())?;
-    let body = resp
-        .body
-        .collect()
-        .await
-        .context("reading manifest response body")?;
-    let bytes = body.into_bytes();
+        .context("downloading manifest")?
+        .with_context(|| format!("manifest not found: {object_key}"))?;
 
     serde_json::from_slice(&bytes).context("parsing manifest JSON")
 }
 
 pub async fn upload_manifest(
-    client: &aws_sdk_s3::Client,
+    client: &RemoteClient,
     bucket: &str,
     prefix: &str,
     manifest_key: &str,
@@ -199,16 +532,9 @@ pub async fn upload_manifest(
     let body = serde_json::to_vec_pretty(manifest).context("serializing manifest")?;
 
     client
-        .put_object()
-        .bucket(bucket)
-        .key(&object_key)
-        .body(body.into())
-        .content_type("application/json")
-        .send()
+        .put(bucket, &object_key, body, Some("application/json"))
         .await
-        .context("uploading manifest to S3")?;
-
-    Ok(())
+        .context("uploading manifest")
 }
 
 /// Format: `{prefix}/_manifests/v3/{namespace}/shards/{shard_hash}.json`
@@ -217,7 +543,7 @@ pub fn shard_object_key(prefix: &str, namespace: &str, shard_hash: &str) -> Stri
 }
 
 pub async fn download_shard(
-    client: &aws_sdk_s3::Client,
+    client: &RemoteClient,
     bucket: &str,
     prefix: &str,
     namespace: &str,
@@ -225,37 +551,22 @@ pub async fn download_shard(
 ) -> Result<Option<Shard>> {
     let object_key = shard_object_key(prefix, namespace, shard_hash);
 
+    // A missing shard is a clean absence (Ok(None)), not an error.
     match client
-        .get_object()
-        .bucket(bucket)
-        .key(&object_key)
-        .send()
+        .get_metadata(bucket, &object_key)
         .await
+        .context("downloading shard")?
     {
-        Ok(resp) => {
-            reject_oversized_metadata("shard", resp.content_length())?;
-            let body = resp
-                .body
-                .collect()
-                .await
-                .context("reading shard response body")?;
-            let bytes = body.into_bytes();
+        Some(bytes) => {
             let shard: Shard = serde_json::from_slice(&bytes).context("parsing shard JSON")?;
             Ok(Some(shard))
         }
-        Err(e) => {
-            let err = e.into_service_error();
-            if err.is_no_such_key() {
-                Ok(None)
-            } else {
-                Err(anyhow::anyhow!("S3 get shard error: {err}"))
-            }
-        }
+        None => Ok(None),
     }
 }
 
 pub async fn upload_shard(
-    client: &aws_sdk_s3::Client,
+    client: &RemoteClient,
     bucket: &str,
     prefix: &str,
     namespace: &str,
@@ -266,16 +577,9 @@ pub async fn upload_shard(
     let body = serde_json::to_vec_pretty(shard).context("serializing shard")?;
 
     client
-        .put_object()
-        .bucket(bucket)
-        .key(&object_key)
-        .body(body.into())
-        .content_type("application/json")
-        .send()
+        .put(bucket, &object_key, body, Some("application/json"))
         .await
-        .context("uploading shard to S3")?;
-
-    Ok(())
+        .context("uploading shard")
 }
 
 #[cfg(test)]
@@ -288,6 +592,7 @@ mod tests {
         // a custom endpoint exercises the profile_name and endpoint_url branches
         // of create_s3_client. Building the client must succeed offline.
         let remote = RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "b".to_string(),
             endpoint: Some("http://localhost:9000".to_string()),
             region: "us-east-1".to_string(),
@@ -303,6 +608,7 @@ mod tests {
     async fn create_s3_client_builds_without_profile_or_endpoint() {
         // The plain path (no profile, no custom endpoint) also builds.
         let remote = RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "b".to_string(),
             endpoint: None,
             region: "us-east-1".to_string(),
@@ -312,6 +618,30 @@ mod tests {
         let _client = create_s3_client(&remote, 30)
             .await
             .expect("client builds offline with defaults");
+    }
+
+    /// Selecting a cloud backend in a build without the matching feature must
+    /// fail with a clear, actionable message rather than panicking. Gated to
+    /// the default build (no `gcp` feature) since with the feature enabled
+    /// `create_backend` would instead attempt a real GCS client construction.
+    #[cfg(not(feature = "gcp"))]
+    #[tokio::test]
+    async fn create_backend_gcs_without_feature_errors_clearly() {
+        let remote = RemoteConfig {
+            backend: crate::config::RemoteBackendKind::Gcs,
+            bucket: "b".to_string(),
+            endpoint: None,
+            region: "us-east-1".to_string(),
+            prefix: "artifacts".to_string(),
+            profile: None,
+        };
+        let err = create_backend(&remote, 30)
+            .await
+            .expect_err("gcs backend without the gcp feature must error");
+        assert!(
+            err.to_string().contains("--features gcp"),
+            "unexpected message: {err}"
+        );
     }
 
     #[test]
@@ -424,9 +754,9 @@ mod tests {
     // the manifest/shard object paths.
     use aws_smithy_http_client::test_util::wire::{ReplayedEvent, WireMockServer};
 
-    /// Build an S3 client whose HTTP traffic is served by `server`, replaying
-    /// the canned `events` in request order.
-    async fn mock_client(events: Vec<ReplayedEvent>) -> (WireMockServer, aws_sdk_s3::Client) {
+    /// Build an S3-backed [`RemoteClient`] whose HTTP traffic is served by
+    /// `server`, replaying the canned `events` in request order.
+    async fn mock_client(events: Vec<ReplayedEvent>) -> (WireMockServer, RemoteClient) {
         let server = WireMockServer::start(events).await;
         let conf = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
@@ -438,7 +768,10 @@ mod tests {
             .http_client(server.http_client())
             .force_path_style(true)
             .build();
-        (server, aws_sdk_s3::Client::from_conf(conf))
+        (
+            server,
+            RemoteClient::S3(aws_sdk_s3::Client::from_conf(conf)),
+        )
     }
 
     fn sample_manifest() -> BuildManifest {

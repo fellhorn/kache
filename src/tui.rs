@@ -2030,6 +2030,7 @@ mod tests {
         state.active_tab = Tab::Build;
         state.service_installed = true;
         state.config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "b".into(),
             endpoint: None,
             region: "us-east-1".into(),

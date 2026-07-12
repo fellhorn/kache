@@ -1,0 +1,80 @@
+---
+title: GCS & Azure setup
+description: Use Google Cloud Storage or Azure Blob Storage as a kache remote cache.
+---
+
+# GCS & Azure setup
+
+In addition to [S3-compatible storage](./s3-setup), kache can use **Google Cloud Storage** or **Azure Blob Storage** as its remote cache backend natively — no S3 gateway required. Both are served by the [`object_store`](https://crates.io/crates/object_store) crate and use each cloud's native authentication (Application Default Credentials, workload identity, service accounts, managed identity).
+
+<Callout type="warn">
+GCS and Azure support is **feature-gated at build time**. A stock kache binary only includes the S3 backend. Build or install kache with the matching Cargo feature:
+
+```sh
+cargo install kache --features gcp     # Google Cloud Storage
+cargo install kache --features azure   # Azure Blob Storage
+cargo install kache --features gcp,azure
+```
+
+Selecting `type = "gcs"` or `type = "azure"` on a binary built without the feature fails fast with a clear error telling you which feature to enable.
+</Callout>
+
+The remote object layout (`{prefix}/v3/…` packs + manifests and `{prefix}/_manifests/…`) is identical across all backends — only the transport and authentication differ. Here the "bucket" is the **GCS bucket** or the **Azure container**.
+
+## Google Cloud Storage
+
+```toml title="~/.config/kache/config.toml"
+[cache.remote]
+type = "gcs"
+bucket = "my-build-cache"
+```
+
+### Authentication
+
+kache uses native GCP credential resolution, in this order:
+
+1. `KACHE_GCS_SA_KEY_PATH` — path to a service-account JSON key file (kache override).
+2. `KACHE_GCS_SA_KEY` — inline service-account JSON (kache override).
+3. **Application Default Credentials**: `GOOGLE_APPLICATION_CREDENTIALS` (service-account key file), then the GCE/GKE metadata server — i.e. **workload identity** on GKE and service-account attachment on GCE work automatically with no extra config.
+
+For CI on GCP, workload identity federation (option 3) is the recommended path — no long-lived keys to manage. For local development, point `GOOGLE_APPLICATION_CREDENTIALS` (or `KACHE_GCS_SA_KEY_PATH`) at a downloaded service-account key.
+
+The service account needs object read/write on the bucket (e.g. `roles/storage.objectAdmin`, or `roles/storage.objectViewer` for pull-only CI runners).
+
+## Azure Blob Storage
+
+```toml title="~/.config/kache/config.toml"
+[cache.remote]
+type = "azure"
+bucket = "my-container"   # the blob container name
+```
+
+### Authentication
+
+Azure credentials are read from the standard `AZURE_STORAGE_*` environment variables, with two kache overrides:
+
+| Variable | Purpose |
+| --- | --- |
+| `AZURE_STORAGE_ACCOUNT_NAME` | Storage account name (or `KACHE_AZURE_ACCOUNT`) |
+| `AZURE_STORAGE_ACCOUNT_KEY` | Shared account key |
+| `AZURE_STORAGE_CLIENT_ID` / `_CLIENT_SECRET` / `_TENANT_ID` | Service-principal auth |
+| `KACHE_AZURE_USE_CLI=1` | Use the logged-in Azure CLI (`az login`) token |
+
+When no static credentials are set, kache falls back to managed identity / workload identity automatically — the idiomatic path for Azure-hosted CI and AKS.
+
+## Common environment overrides
+
+The backend-neutral settings use the same `KACHE_*` variables as the S3 backend, so CI can configure everything without a config file:
+
+| Env var | Meaning |
+| --- | --- |
+| `KACHE_REMOTE_TYPE` | `s3` \| `gcs` \| `azure` (overrides `type`) |
+| `KACHE_S3_BUCKET` | Bucket / container name (also the "is a remote configured?" switch) |
+| `KACHE_S3_PREFIX` | Key prefix (default `artifacts`) |
+
+```sh
+# GCS in CI with workload identity — no keys in the environment
+KACHE_REMOTE_TYPE=gcs KACHE_S3_BUCKET=my-build-cache kache sync --push
+```
+
+`sync`, prefetch, and background uploads behave identically to the S3 backend — see [Sync](./sync) and [CI setup](./ci).

@@ -116,8 +116,46 @@ pub struct PlannerConfig {
     pub token: Option<String>,
 }
 
+/// Which remote object-store backend serves the cache.
+///
+/// `S3` uses the always-on `aws-sdk-s3` path. `Gcs`/`Azure` are served by the
+/// `object_store` crate and require kache to be built with the `gcp`/`azure`
+/// Cargo feature respectively; selecting one without the matching feature is a
+/// clean runtime error (see [`crate::remote::create_backend`]), not a parse or
+/// compile failure — so config parsing stays feature-independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteBackendKind {
+    #[default]
+    S3,
+    Gcs,
+    Azure,
+}
+
+impl RemoteBackendKind {
+    /// Parse the `[cache.remote] type` field / `KACHE_REMOTE_TYPE`. Unknown or
+    /// absent values fall back to S3, preserving the existing default.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gcs" | "gcp" | "google" => Self::Gcs,
+            "azure" | "abs" => Self::Azure,
+            _ => Self::S3,
+        }
+    }
+
+    /// URI scheme used in human-facing "remote configured" messages.
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Gcs => "gs",
+            Self::Azure => "azure",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteConfig {
+    /// Which backend serves this remote (S3 / GCS / Azure).
+    pub backend: RemoteBackendKind,
     pub bucket: String,
     pub endpoint: Option<String>,
     pub region: String,
@@ -658,7 +696,24 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        // Backend discriminator: `KACHE_REMOTE_TYPE` env wins over the file's
+        // `[cache.remote] type` field, then defaults to S3 — matching the
+        // env-over-file precedence of every other remote setting above.
+        let backend = env_or_ignored("KACHE_REMOTE_TYPE", ignore_env)
+            .ok()
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.remote.as_ref())
+                    .and_then(|r| r._type.clone())
+            })
+            .map(|s| RemoteBackendKind::parse(&s))
+            .unwrap_or_default();
+
         Some(RemoteConfig {
+            backend,
             bucket,
             endpoint,
             region,
@@ -1119,6 +1174,27 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn remote_backend_kind_parses_aliases_and_defaults_to_s3() {
+        assert_eq!(RemoteBackendKind::parse("gcs"), RemoteBackendKind::Gcs);
+        assert_eq!(RemoteBackendKind::parse("GCP"), RemoteBackendKind::Gcs);
+        assert_eq!(RemoteBackendKind::parse(" google "), RemoteBackendKind::Gcs);
+        assert_eq!(RemoteBackendKind::parse("azure"), RemoteBackendKind::Azure);
+        assert_eq!(RemoteBackendKind::parse("ABS"), RemoteBackendKind::Azure);
+        assert_eq!(RemoteBackendKind::parse("s3"), RemoteBackendKind::S3);
+        // Unknown / empty falls back to S3, preserving the historical default.
+        assert_eq!(RemoteBackendKind::parse(""), RemoteBackendKind::S3);
+        assert_eq!(RemoteBackendKind::parse("wat"), RemoteBackendKind::S3);
+        assert_eq!(RemoteBackendKind::default(), RemoteBackendKind::S3);
+    }
+
+    #[test]
+    fn remote_backend_kind_scheme() {
+        assert_eq!(RemoteBackendKind::S3.scheme(), "s3");
+        assert_eq!(RemoteBackendKind::Gcs.scheme(), "gs");
+        assert_eq!(RemoteBackendKind::Azure.scheme(), "azure");
+    }
 
     fn config_path_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

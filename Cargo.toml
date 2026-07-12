@@ -18,6 +18,21 @@ members = ["crates/kache-core", "crates/kache-e2e", "crates/kache-service"]
 # realistic standalone consumers of kache.
 resolver = "3"
 
+[features]
+default = []
+# GCS / Azure cloud backends via the `object_store` crate. Off by default.
+#
+# We deliberately AVOID object_store's `gcp`/`azure` umbrella features: each
+# pulls in `reqwest/rustls` + `aws-lc-rs`, which drags `aws-lc-sys` into the
+# tree and breaks the `aarch64-pc-windows-msvc` cross-compile (see the TLS
+# note below). Instead we compose the transport-only `reqwest` feature with
+# object_store's `ring` crypto provider and its per-cloud `-base` logic,
+# reusing kache's own reqwest `rustls-no-provider` + process-default ring
+# provider. Merge gate: `cargo tree -e features --features gcp,azure |
+# grep -i aws-lc` must be empty.
+gcp = ["dep:object_store", "object_store/gcp-base", "object_store/reqwest", "object_store/ring"]
+azure = ["dep:object_store", "object_store/azure-base", "object_store/reqwest", "object_store/ring"]
+
 [dependencies]
 blake3 = "1"
 # TLS provider: `ring`, NOT aws-lc-rs. We avoid `aws-lc-sys` entirely
@@ -82,6 +97,12 @@ unicode-normalization = "0.1"
 # the classifier on every cc compile argument; bounded cost is a design
 # requirement.
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+bytes = "1"
+# GCS/Azure cloud backends. aws-sdk-s3 remains the (always-on) S3 path; this is
+# only compiled when the `gcp`/`azure` features are enabled. See the [features]
+# note above for why we compose base features rather than object_store's
+# `gcp`/`azure` umbrella features (aws-lc-sys avoidance).
+object_store = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # `pure` drops blake3's C SIMD (`c/blake3_neon.c` / SSE intrinsics), whose

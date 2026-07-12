@@ -1012,7 +1012,9 @@ impl S3KeyCache {
 pub(crate) struct Daemon {
     config: Config,
     store: OnceLock<Mutex<Store>>,
-    s3_client: tokio::sync::OnceCell<aws_sdk_s3::Client>,
+    // Holds the configured remote backend (S3 / GCS / Azure). Named `s3_client`
+    // for historical reasons; the type is the backend-agnostic RemoteClient.
+    s3_client: tokio::sync::OnceCell<crate::remote::RemoteClient>,
     key_cache: Arc<S3KeyCache>,
     remote_health: Arc<RemoteHealth>,
     s3_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1195,8 +1197,8 @@ impl Daemon {
             .take();
     }
 
-    /// Lazy-init the S3 client (requires remote config).
-    pub(crate) async fn get_s3_client(&self) -> Result<&aws_sdk_s3::Client> {
+    /// Lazy-init the remote backend client (requires remote config).
+    pub(crate) async fn get_s3_client(&self) -> Result<&crate::remote::RemoteClient> {
         self.s3_client
             .get_or_try_init(|| async {
                 let remote = self
@@ -1204,7 +1206,7 @@ impl Daemon {
                     .remote
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("no remote configured"))?;
-                crate::remote::create_s3_client(remote, self.config.s3_pool_idle_secs).await
+                crate::remote::create_backend(remote, self.config.s3_pool_idle_secs).await
             })
             .await
     }
@@ -2169,6 +2171,7 @@ impl Daemon {
         let remote_endpoint = remote.endpoint.clone();
         let remote_region = remote.region.clone();
         let remote_profile = remote.profile.clone();
+        let remote_backend = remote.backend;
         let cancel_rx = self.prefetch_cancel.subscribe();
         tokio::spawn(async move {
             let mut in_flight = futures::stream::FuturesUnordered::new();
@@ -2223,6 +2226,7 @@ impl Daemon {
                 let endpoint = remote_endpoint.clone();
                 let region = remote_region.clone();
                 let profile = remote_profile.clone();
+                let bk = remote_backend;
                 let download_plan = crate::remote_plan::RemotePlanner::new(&d.config)
                     .plan(crate::remote_plan::RemoteWorkload::Prefetch);
                 in_flight.push(tokio::spawn(async move {
@@ -2251,6 +2255,7 @@ impl Daemon {
                     let blobs_dir = d.config.store_dir().join("blobs");
                     let start = Instant::now();
                     let remote_cfg = crate::config::RemoteConfig {
+                        backend: bk,
                         bucket: b,
                         endpoint,
                         region,
@@ -3252,7 +3257,7 @@ async fn manifest_prefetch(daemon: &Arc<Daemon>) {
 /// from S3 in parallel, collect cache keys.
 async fn shard_prefetch(
     daemon: &Arc<Daemon>,
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     bucket: &str,
     prefix: &str,
     namespace: &str,
@@ -3264,7 +3269,7 @@ async fn shard_prefetch(
 
 async fn shard_prefetch_for_deps(
     daemon: &Arc<Daemon>,
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     bucket: &str,
     prefix: &str,
     namespace: &str,
@@ -3335,7 +3340,7 @@ async fn shard_prefetch_for_deps(
 /// Monolithic build-manifest prefetch: download the manifest and filter by compile cost.
 async fn monolithic_manifest_prefetch(
     daemon: &Arc<Daemon>,
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     remote: &crate::config::RemoteConfig,
 ) {
     let manifest_key =
@@ -6671,6 +6676,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -6812,6 +6818,7 @@ mod tests {
 
     fn test_remote_config() -> crate::config::RemoteConfig {
         crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "bucket".to_string(),
             endpoint: None,
             region: "us-east-1".to_string(),
@@ -6820,7 +6827,9 @@ mod tests {
         }
     }
 
-    async fn mock_s3_client(events: Vec<ReplayedEvent>) -> (WireMockServer, aws_sdk_s3::Client) {
+    async fn mock_s3_client(
+        events: Vec<ReplayedEvent>,
+    ) -> (WireMockServer, crate::remote::RemoteClient) {
         let server = WireMockServer::start(events).await;
         let conf = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
@@ -6832,7 +6841,10 @@ mod tests {
             .http_client(server.http_client())
             .force_path_style(true)
             .build();
-        (server, aws_sdk_s3::Client::from_conf(conf))
+        (
+            server,
+            crate::remote::RemoteClient::S3(aws_sdk_s3::Client::from_conf(conf)),
+        )
     }
 
     #[tokio::test]
@@ -7689,6 +7701,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -7729,6 +7742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -7797,6 +7811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -7826,6 +7841,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -7856,6 +7872,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),
@@ -7910,6 +7927,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.remote = Some(crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "test".into(),
             endpoint: Some("http://localhost:9000".into()),
             region: "us-east-1".into(),

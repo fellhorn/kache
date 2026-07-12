@@ -31,7 +31,7 @@ pub struct RemotePlan {
 impl RemotePlan {
     pub fn layout<'a>(
         &self,
-        client: &'a aws_sdk_s3::Client,
+        client: &'a crate::remote::RemoteClient,
         remote: &'a RemoteConfig,
     ) -> RemoteLayout<'a> {
         match self.layout {

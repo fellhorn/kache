@@ -7,6 +7,8 @@ description: Configure an S3-compatible remote cache and connect kache to it.
 
 kache supports any S3-compatible storage: AWS S3, Cloudflare R2, Ceph, MinIO, and others. The configuration is the same regardless of provider — you only need to adjust the endpoint and credentials.
 
+S3 is the default backend and is always available. For native **Google Cloud Storage** or **Azure Blob Storage** (rather than an S3 gateway), set `type = "gcs"` / `type = "azure"` and see [GCS & Azure setup](./gcs-azure-setup). The `type` field selects the backend; omitting it (or `type = "s3"`) keeps the S3 behavior described here.
+
 ## Minimal configuration
 
 ```toml title="~/.config/kache/config.toml"

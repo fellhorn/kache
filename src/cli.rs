@@ -374,7 +374,11 @@ pub(crate) fn render_stats(
         } else {
             format!("/{}", remote.prefix)
         };
-        lines.push(format!("Remote:     s3://{}{prefix}", remote.bucket));
+        lines.push(format!(
+            "Remote:     {}://{}{prefix}",
+            remote.backend.scheme(),
+            remote.bucket
+        ));
     } else if config.local_only {
         lines.push("Remote:     local-only mode (remote + planner ignored)".to_string());
     } else {
@@ -2022,7 +2026,7 @@ pub fn doctor(
         checks.push(Check {
             label: "Remote",
             pass: true,
-            detail: format!("s3://{}", remote.bucket),
+            detail: format!("{}://{}", remote.backend.scheme(), remote.bucket),
             fix: None,
         });
     } else if let Some(ref cfg) = config
@@ -2587,9 +2591,9 @@ async fn sync_inner(
     lock_crates: Option<&std::collections::HashSet<String>>,
     pull_workspace: bool,
 ) -> Result<()> {
-    let client = crate::remote::create_s3_client(remote, config.s3_pool_idle_secs)
+    let client = crate::remote::create_backend(remote, config.s3_pool_idle_secs)
         .await
-        .context("connecting to S3 — check credentials and endpoint")?;
+        .context("connecting to remote — check credentials and endpoint")?;
     sync_with_client(
         &client,
         config,
@@ -2611,7 +2615,7 @@ async fn sync_inner(
 /// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_client(
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     config: &Config,
     store: &Store,
     remote: &crate::config::RemoteConfig,
@@ -2967,7 +2971,7 @@ pub fn save_manifest(
     let pool_idle_secs = config.s3_pool_idle_secs;
     let entry_count = entries.len();
     rt.block_on(async {
-        let client = crate::remote::create_s3_client(remote, pool_idle_secs).await?;
+        let client = crate::remote::create_backend(remote, pool_idle_secs).await?;
         upload_manifest_and_shards(
             &client,
             remote,
@@ -3033,7 +3037,7 @@ fn manifest_entries_from_events(
 /// Takes the S3 client by reference so tests can drive it against a mock S3
 /// server (the production caller injects a real client from `create_s3_client`).
 async fn upload_manifest_and_shards(
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     remote: &crate::config::RemoteConfig,
     key: &str,
     namespace: Option<&str>,
@@ -3077,7 +3081,7 @@ async fn upload_manifest_and_shards(
 ///
 /// Returns the number of shards uploaded.
 async fn upload_shards(
-    client: &aws_sdk_s3::Client,
+    client: &crate::remote::RemoteClient,
     bucket: &str,
     prefix: &str,
     namespace: &str,
@@ -4197,7 +4201,7 @@ mod tests {
     // ── upload_shards against a mock S3 ──────────────────────────────────────
     use aws_smithy_http_client::test_util::wire::{ReplayedEvent, WireMockServer};
 
-    async fn mock_s3(events: Vec<ReplayedEvent>) -> (WireMockServer, aws_sdk_s3::Client) {
+    async fn mock_s3(events: Vec<ReplayedEvent>) -> (WireMockServer, crate::remote::RemoteClient) {
         let server = WireMockServer::start(events).await;
         let conf = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
@@ -4209,7 +4213,10 @@ mod tests {
             .http_client(server.http_client())
             .force_path_style(true)
             .build();
-        (server, aws_sdk_s3::Client::from_conf(conf))
+        (
+            server,
+            crate::remote::RemoteClient::S3(aws_sdk_s3::Client::from_conf(conf)),
+        )
     }
 
     #[tokio::test]
@@ -4294,7 +4301,7 @@ mod tests {
             .endpoint_url("http://127.0.0.1:1")
             .force_path_style(true)
             .build();
-        let client = aws_sdk_s3::Client::from_conf(conf);
+        let client = crate::remote::RemoteClient::S3(aws_sdk_s3::Client::from_conf(conf));
 
         let err = upload_shards(&client, "bucket", "prefix", "ns", &lock, &[])
             .await
@@ -4886,6 +4893,7 @@ mod tests {
         // client or making any network call.
         let dir = tempfile::tempdir().unwrap();
         let remote = crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "b".to_string(),
             endpoint: Some("http://127.0.0.1:1".to_string()),
             region: "us-east-1".to_string(),
@@ -5024,6 +5032,7 @@ mod tests {
 
     fn test_remote_cfg() -> crate::config::RemoteConfig {
         crate::config::RemoteConfig {
+            backend: crate::config::RemoteBackendKind::S3,
             bucket: "bucket".to_string(),
             endpoint: None,
             region: "us-east-1".to_string(),
